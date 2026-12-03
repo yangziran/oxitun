@@ -10,7 +10,7 @@ use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::Emitter;
 use tauri::{AppHandle, Manager, State};
-use tauri_plugin_autostart::MacosLauncher;
+use tauri_plugin_autostart::{ManagerExt, MacosLauncher};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::Mutex;
 
@@ -805,6 +805,48 @@ async fn get_running_state(state: State<'_, AppState>) -> Result<bool, String> {
     Ok(state.manager.lock().await.is_some())
 }
 
+/// 旧版 autostart 插件用 LaunchAgent plist 实现开机自启：它不会出现在系统
+/// 「登录项」列表里，也不立即加载到 launchd。升级到登录项方式后需要清掉它，
+/// 否则一次登录可能拉起两个实例。
+#[cfg(target_os = "macos")]
+fn legacy_autostart_plist(app: &AppHandle) -> Option<PathBuf> {
+    dirs::home_dir().map(|home| {
+        home.join("Library")
+            .join("LaunchAgents")
+            .join(format!("{}.plist", app.package_info().name))
+    })
+}
+
+/// 开机自启是否真正注册：新登录项或旧 LaunchAgent 任一存在即视为已注册。
+#[tauri::command]
+fn get_autostart_state(app: AppHandle) -> Result<bool, String> {
+    let mut enabled = app
+        .autolaunch()
+        .is_enabled()
+        .map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    if !enabled {
+        if let Some(path) = legacy_autostart_plist(&app) {
+            enabled = path.exists();
+        }
+    }
+    Ok(enabled)
+}
+
+/// 清理旧版 LaunchAgent plist（不触碰系统其它登录项）。
+#[tauri::command]
+fn remove_legacy_autostart_agent(app: AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    if let Some(path) = legacy_autostart_plist(&app) {
+        if path.exists() {
+            std::fs::remove_file(&path).map_err(|e| format!("清理旧登录配置失败: {e}"))?;
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = app;
+    Ok(())
+}
+
 /// 用户决策待确认的主机密钥：accept=true 信任并持久化，false 拒绝。
 /// 决策身份为 request_id（前端从事件/补拉列表中获得）：精确匹配本次请求，
 /// 旧弹窗残留的 request_id 在请求超时/被替换后自动失效，不会误批准后续请求
@@ -918,7 +960,22 @@ pub fn run() {
     let log_store = Arc::new(logs::LogStore::new());
     logs::TeeLogger::new(log_store.clone()).init();
     let log_store_setup = log_store.clone();
+    // macOS 用 AppleScript 注册「登录项」：能在系统设置里看到、用户可自行取消；
+    // LaunchAgent 方式只写 plist，不出现在登录项列表也不立即加载，容易被误判为未注册。
+    let autostart_plugin = {
+        #[cfg(target_os = "macos")]
+        {
+            tauri_plugin_autostart::Builder::new()
+                .macos_launcher(MacosLauncher::AppleScript)
+                .build()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            tauri_plugin_autostart::Builder::new().build()
+        }
+    };
     tauri::Builder::default()
+        .plugin(autostart_plugin)
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             // 第二实例启动时把已有窗口带到前台（参照托盘左键逻辑：
             // macOS 需恢复 Regular activation policy 并 show app，仅 set_focus 不够）
@@ -932,10 +989,6 @@ pub fn run() {
                 let _ = window.set_focus();
             }
         }))
-        .plugin(tauri_plugin_autostart::init(
-            MacosLauncher::LaunchAgent,
-            Some(vec![]),
-        ))
         .setup(move |app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Regular);
@@ -964,12 +1017,15 @@ pub fn run() {
 
             let config_path = get_config_path(&app_handle);
 
-            let mut initial_config = if config_path.exists() {
+            // 全新安装（配置文件不存在）时采用推荐默认值：开机自启 + 自动启动主代理。
+            // 已有配置一律按文件内容加载，升级不会把用户明确关闭的选项重新打开。
+            let is_first_run = !config_path.exists();
+            let mut initial_config = if !is_first_run {
                 Config::load_from_file(&config_path)
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
             } else {
                 Config {
-                    general: Default::default(),
+                    general: oxitun_core::config::GeneralConfig::first_run_defaults(),
                     servers: vec![],
                     tunnels: vec![],
                     routing: Default::default(),
@@ -1116,17 +1172,30 @@ pub fn run() {
                 .build(app)?;
 
             update_tray_menu(&app_handle);
+            // 全新安装默认开启开机自启：这里补做登录项注册，让默认值真正生效。
+            // 静默处理——失败不影响启动，用户可在偏好设置里重试并看到明确报错。
+            if is_first_run {
+                #[cfg(target_os = "macos")]
+                if let Some(path) = legacy_autostart_plist(&app_handle) {
+                    if path.exists() {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+                let _ = app_handle.autolaunch().enable();
+            }
             let app_handle_clone = app_handle.clone();
             tauri::async_runtime::spawn(async move {
                 let state = app_handle_clone.state::<AppState>();
-                let auto_connect = {
+                let (auto_connect, has_servers) = {
                     let config_guard = state.config.lock().await;
-                    config_guard
-                        .as_ref()
-                        .map(|c| c.general.auto_connect)
-                        .unwrap_or(false)
+                    let cfg = config_guard.as_ref();
+                    (
+                        cfg.map(|c| c.general.auto_connect).unwrap_or(false),
+                        cfg.map(|c| !c.servers.is_empty()).unwrap_or(false),
+                    )
                 };
-                if auto_connect {
+                // 自动启动主代理需要至少一个已配置的节点，否则只会报「No servers available」
+                if auto_connect && has_servers {
                     // 统一走 lifecycle 包装：auto_connect 与前端命令/托盘操作互斥
                     let _ = lifecycle_start(&state, &app_handle_clone).await;
                 }
@@ -1156,6 +1225,8 @@ pub fn run() {
             start_tunnels,
             stop_tunnels,
             get_running_state,
+            get_autostart_state,
+            remove_legacy_autostart_agent,
             resolve_host_key,
             get_pending_host_keys,
             remove_known_host,

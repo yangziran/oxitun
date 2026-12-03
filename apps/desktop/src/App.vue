@@ -322,8 +322,11 @@ onMounted(async () => {
     isRunning.value = await invoke("get_running_state");
     
     try {
-      config.value.general.auto_startup = await isEnabled();
-    } catch(e) {}
+      // 兼顾新版登录项与旧版 LaunchAgent 注册，避免勾选状态与实际自启不一致
+      config.value.general.auto_startup = await invoke<boolean>("get_autostart_state");
+    } catch(e) {
+      try { config.value.general.auto_startup = await isEnabled(); } catch(_) {}
+    }
     
     try {
       await getCurrentWindow().setAlwaysOnTop(!!config.value.general.pin_window);
@@ -395,6 +398,44 @@ async function loadConfig() {
   }
 }
 
+// 节点改名时同步所有按名称的引用。隧道 server_names 与 ProxyJump 都是以节点名
+// 互相引用的，改名不同步会让后端整批校验报「隧道 X 引用了不存在的服务器 Y」。
+function renameServerReferences(oldName: string, newName: string) {
+  if (!oldName || oldName === newName) return;
+  for (const tun of config.value.tunnels) {
+    if (tun.server_names.some(n => n === oldName)) {
+      tun.server_names = tun.server_names.map(n => (n === oldName ? newName : n));
+    }
+  }
+  for (const srv of config.value.servers) {
+    if (srv.jump_host === oldName) srv.jump_host = newName;
+  }
+}
+
+// 编辑节点名时先记住旧名：失焦时一次性把引用迁到新名，避免逐字更新时
+// 中间态重名导致误改其它节点的引用。
+let editingServerOldName: string | null = null;
+function beginServerNameEdit() {
+  editingServerOldName = config.value.servers[selectedServerIdx.value]?.name ?? null;
+}
+function finishServerNameEdit() {
+  const srv = config.value.servers[selectedServerIdx.value];
+  const oldName = editingServerOldName;
+  editingServerOldName = null;
+  if (srv && oldName) renameServerReferences(oldName, srv.name);
+  saveConfig();
+}
+
+// 新装用户第一次给节点命名时，主代理可能还没有绑定节点（后端只在内存里补齐），
+// 保存前补齐引用，避免写盘后与主代理状态不一致。
+function ensurePrimaryServerRef() {
+  if (config.value.servers.length === 0) return;
+  const pt = config.value.tunnels.find(t => t.primary);
+  if (pt && pt.server_names.length === 0) {
+    pt.server_names = [config.value.servers[0].name];
+  }
+}
+
 // ===== 表单字段级校验：保存前整批检查，问题定位到具体条目 =====
 function validateConfig(): string | null {
   const seenServers = new Set<string>();
@@ -417,12 +458,15 @@ function validateConfig(): string | null {
   return null;
 }
 
-async function saveConfig(): Promise<boolean> {
+// silent=true 时只落盘不弹「配置已保存」，供调用方自行给出更贴切的提示，
+// 避免"已保存"的成功提示与随后的失败提示叠加造成矛盾反馈。
+async function saveConfig(silent: boolean = false): Promise<boolean> {
+  ensurePrimaryServerRef();
   const err = validateConfig();
   if (err) { toast("error", err); return false; }
   try {
     await invoke("save_config", { newConfig: config.value });
-    toast("success", "配置已保存");
+    if (!silent) toast("success", "配置已保存");
     return true;
   } catch (e) {
     toast("error", `保存失败: ${e}`);
@@ -430,12 +474,67 @@ async function saveConfig(): Promise<boolean> {
   }
 }
 
+// 保存配置后按「保存前主代理是否在运行」决定是否恢复运行。
+// 后端保存事务会尝试重启，这里按实际运行状态兜底，避免只停止不重启。
+// 两条路径的反馈保持一致：恢复运行成功都提示"主代理已重启"。
+async function saveWithProxyRestore() {
+  const wasRunning = isRunning.value;
+  const saved = await saveConfig(true);
+  if (!wasRunning) {
+    if (saved) toast("success", "配置已保存");
+    return;
+  }
+  try {
+    let running = await invoke<boolean>("get_running_state");
+    if (!running) {
+      await invoke("start_tunnels");
+      running = await invoke<boolean>("get_running_state");
+    }
+    isRunning.value = running;
+    if (!running) {
+      toast("error", "配置已保存，但主代理未能恢复运行");
+    } else {
+      toast("success", "配置已保存，主代理已重启");
+    }
+  } catch (e) {
+    // 保存失败时后端已给出保存错误，这里不重复提示
+    if (!saved) return;
+    toast("error", `配置已保存，但主代理重启失败: ${e}`);
+  }
+}
+
 async function toggleAutostart() {
-  if (!await saveConfig()) return;
-  if (config.value.general.auto_startup) {
-    await enable();
-  } else {
-    await disable();
+  const previous = !config.value.general.auto_startup;
+  const desired = config.value.general.auto_startup;
+  if (!await saveConfig(true)) {
+    config.value.general.auto_startup = previous;
+    return;
+  }
+  try {
+    if (desired) {
+      // 清理旧版 LaunchAgent 写法，避免与新登录项重复拉起应用
+      await invoke("remove_legacy_autostart_agent");
+      await enable();
+    } else {
+      // 旧版只有 LaunchAgent、没有登录项时，System Events 删除会报错；
+      // 忽略该错误，后续按实际状态核对即可。
+      try { await disable(); } catch(_) {}
+      await invoke("remove_legacy_autostart_agent");
+    }
+    const actual = await invoke<boolean>("get_autostart_state");
+    if (actual !== desired) {
+      // 回滚到操作前状态并静默落盘，只保留这一条错误提示
+      config.value.general.auto_startup = actual;
+      await saveConfig(true);
+      toast("error", desired ? "开机自启未注册成功，请检查系统「自动化」权限" : "开机自启未能取消，请在系统设置中手动移除");
+    } else {
+      toast("success", desired ? "已注册开机自启" : "已取消开机自启");
+    }
+  } catch (e) {
+    // 失败时回滚勾选状态并写回，避免 UI 显示与实际注册不一致
+    config.value.general.auto_startup = previous;
+    await saveConfig(true);
+    toast("error", `开机自启设置失败: ${e}`);
   }
 }
 
@@ -616,11 +715,16 @@ function addServer() {
   let n = config.value.servers.length + 1;
   while (config.value.servers.some(s => s.name === `节点 ${n}`)) n++;
   const newName = `节点 ${n}`;
+  // 只在没有任何有效选中项时（首次添加、或删空后）自动选中新节点；
+  // 用户已选中某个节点时保持选中，避免添加节点把详情面板切走。
+  const hasSelection = selectedServerIdx.value >= 0
+    && selectedServerIdx.value < config.value.servers.length;
   config.value.servers.push({
     name: newName, host: "127.0.0.1", port: 22, user: "root", pool_size: 8, keep_alive_interval: 3,
     timeout_seconds: 15, strict_host_key: true, auth_type: "password"
   });
-  selectedServerIdx.value = config.value.servers.length - 1; advancedExpanded.value = false;
+  if (!hasSelection) selectedServerIdx.value = config.value.servers.length - 1;
+  advancedExpanded.value = false;
 }
 
 async function removeServer(index: number) {
@@ -718,19 +822,19 @@ async function removeServer(index: number) {
                 <div class="control" style="width: 100%; display: flex; gap: 8px; align-items: center; justify-content: center;">
                   <span style="width: 120px; flex-shrink: 0; text-align: center; font-size: 13px; color: var(--text);">SOCKS5 动态代理</span>
 
-                  <select :key="primaryTunnel.server_names[0]" v-model="primaryTunnel.server_names[0]" @change="saveConfig" style="width: 200px; flex-shrink: 0;">
+                  <select :key="primaryTunnel.server_names[0]" v-model="primaryTunnel.server_names[0]" @change="saveConfig()" style="width: 200px; flex-shrink: 0;">
                     <option v-for="srv in config.servers" :key="srv.name" :value="srv.name">{{ srv.name }}</option>
                   </select>
 
                   <span style="font-weight: 500;">:</span>
 
-                  <input type="number" v-model.number="primaryTunnel.port" placeholder="1080" @blur="saveConfig" style="width: 70px; flex-shrink: 0; text-align: center;" />
+                  <input type="number" v-model.number="primaryTunnel.port" placeholder="1080" @blur="saveConfig()" style="width: 70px; flex-shrink: 0; text-align: center;" />
                 </div>
               </div>
 
               <div class="mac-row" style="padding-top: 8px; padding-bottom: 8px;">
                 <div class="control" style="justify-content: center; gap: 8px; width: 100%; align-items: center;">
-                  <input type="checkbox" v-model="primaryTunnel.share_on_lan" @change="saveConfig" style="margin: 0;" />
+                  <input type="checkbox" v-model="primaryTunnel.share_on_lan" @change="saveWithProxyRestore" style="margin: 0;" />
                   <span style="font-size: 13px; color: var(--text);">允许局域网连接</span>
                 </div>
               </div>
@@ -776,7 +880,7 @@ async function removeServer(index: number) {
                 
                 <div class="mac-row" style="border-bottom: none; padding-bottom: 0; padding-top: 4px;">
                   <div class="control" style="width: 100%; display: flex; gap: 8px; align-items: center; justify-content: center;">
-                    <select v-model="tun.type" @change="saveConfig" style="width: 120px; flex-shrink: 0; text-align: center;">
+                    <select v-model="tun.type" @change="saveConfig()" style="width: 120px; flex-shrink: 0; text-align: center;">
                       <option value="dynamic">动态代理 (SOCKS5)</option>
                       <option value="local">本地端口转发 (Local)</option>
                       <option value="remote">远程反向转发 (Remote)</option>
@@ -792,20 +896,20 @@ async function removeServer(index: number) {
                     
                     <span style="font-weight: 500;">:</span>
                     
-                    <input type="number" v-model.number="tun.port" placeholder="1080" @blur="saveConfig" style="width: 70px; flex-shrink: 0; text-align: center;" />
+                    <input type="number" v-model.number="tun.port" placeholder="1080" @blur="saveConfig()" style="width: 70px; flex-shrink: 0; text-align: center;" />
                   </div>
                 </div>
                 
                 <div class="mac-row" v-if="['local', 'remote', 'dns', 'dns_dot', 'dns_doh'].includes(tun.type)" style="border-bottom: none; padding-top: 12px; padding-bottom: 4px;">
                   <div class="control" style="width: 100%; display: flex; gap: 8px; align-items: center; justify-content: center;">
                     <span style="font-size: 13px; color: var(--text); white-space: nowrap;">{{ ['dns', 'dns_dot', 'dns_doh'].includes(tun.type) ? '上游 DNS:' : '目标地址:' }}</span>
-                    <input v-model="tun.remote_addr" :placeholder="['dns_dot', 'dns_doh'].includes(tun.type) ? '例如: dot.pub 或 doh.pub:443' : (tun.type === 'dns' ? '例如: 8.8.8.8:53' : '例如: 192.168.1.1:80')" @blur="saveConfig" style="width: 200px; text-align: center;" />
+                    <input v-model="tun.remote_addr" :placeholder="['dns_dot', 'dns_doh'].includes(tun.type) ? '例如: dot.pub 或 doh.pub:443' : (tun.type === 'dns' ? '例如: 8.8.8.8:53' : '例如: 192.168.1.1:80')" @blur="saveConfig()" style="width: 200px; text-align: center;" />
                   </div>
                 </div>
                 
                 <div class="mac-row" style="padding-top: 8px; padding-bottom: 4px;">
                   <div class="control" style="justify-content: center; gap: 8px; width: 100%; align-items: center;">
-                    <input type="checkbox" v-model="tun.share_on_lan" @change="saveConfig" style="margin: 0;" />
+                    <input type="checkbox" v-model="tun.share_on_lan" @change="saveWithProxyRestore" style="margin: 0;" />
                     <span style="font-size: 13px; color: var(--text);">允许局域网连接</span>
                   </div>
                 </div>
@@ -820,7 +924,7 @@ async function removeServer(index: number) {
         <div class="master-list">
           <div class="servers-scroll">
             <div
-              v-for="(srv, idx) in config.servers" :key="srv.name"
+              v-for="(srv, idx) in config.servers" :key="idx"
               class="server-row"
               :class="{ 'server-active': selectedServerIdx === idx }"
               @click="selectServer(idx)"
@@ -853,41 +957,41 @@ async function removeServer(index: number) {
               <div class="mac-row">
                 <label>节点名称</label>
                 <div class="control">
-                  <input v-model="config.servers[selectedServerIdx].name" placeholder="例如: 日本节点 01" @blur="saveConfig" />
+                  <input v-model="config.servers[selectedServerIdx].name" placeholder="例如: 日本节点 01" @focus="beginServerNameEdit" @blur="finishServerNameEdit" />
                 </div>
               </div>
               
               <div class="mac-row">
                 <label>服务器 (IP:端口)</label>
                 <div class="control" style="gap: 8px; max-width: 280px; width: 100%;">
-                  <input v-model="config.servers[selectedServerIdx].host" placeholder="IP 或 域名" @blur="saveConfig" style="flex: 1;" />
+                  <input v-model="config.servers[selectedServerIdx].host" placeholder="IP 或 域名" @blur="saveConfig()" style="flex: 1;" />
                   <span>:</span>
-                  <input type="number" v-model.number="config.servers[selectedServerIdx].port" class="short-input" style="width: 70px;" @blur="saveConfig" />
+                  <input type="number" v-model.number="config.servers[selectedServerIdx].port" class="short-input" style="width: 70px;" @blur="saveConfig()" />
                 </div>
               </div>
 
               <div class="mac-row">
                 <label>登录用户</label>
                 <div class="control">
-                  <input v-model="config.servers[selectedServerIdx].user" placeholder="root" @blur="saveConfig" />
+                  <input v-model="config.servers[selectedServerIdx].user" placeholder="root" @blur="saveConfig()" />
                 </div>
               </div>
 
               <div class="mac-row">
                 <label>身份验证</label>
                 <div class="control" style="gap: 8px; max-width: 300px; width: 100%;">
-                  <select v-model="config.servers[selectedServerIdx].auth_type" @change="saveConfig" style="width: 100px; flex-shrink: 0;">
+                  <select v-model="config.servers[selectedServerIdx].auth_type" @change="saveConfig()" style="width: 100px; flex-shrink: 0;">
                     <option value="password">密码</option>
                     <option value="key">私钥</option>
                   </select>
                   
                   <input v-if="config.servers[selectedServerIdx].auth_type === 'password'"
                          type="password" v-model="config.servers[selectedServerIdx].password" 
-                         placeholder="输入登录密码" @blur="saveConfig" style="flex: 1;" />
+                         placeholder="输入登录密码" @blur="saveConfig()" style="flex: 1;" />
                          
                   <input v-else 
                          v-model="config.servers[selectedServerIdx].key_path" 
-                         placeholder="例如: ~/.ssh/id_rsa" @blur="saveConfig" style="flex: 1;" />
+                         placeholder="例如: ~/.ssh/id_rsa" @blur="saveConfig()" style="flex: 1;" />
                 </div>
               </div>
 
@@ -909,35 +1013,35 @@ async function removeServer(index: number) {
                 <div class="mac-row">
                   <label>连接池大小</label>
                   <div class="control">
-                    <input type="number" v-model.number="config.servers[selectedServerIdx].pool_size" @blur="saveConfig" />
+                    <input type="number" v-model.number="config.servers[selectedServerIdx].pool_size" @blur="saveConfig()" />
                   </div>
                 </div>
                 
                 <div class="mac-row">
                   <label>超时时间 (秒)</label>
                   <div class="control">
-                    <input type="number" v-model.number="config.servers[selectedServerIdx].timeout_seconds" @blur="saveConfig" />
+                    <input type="number" v-model.number="config.servers[selectedServerIdx].timeout_seconds" @blur="saveConfig()" />
                   </div>
                 </div>
                 
                 <div class="mac-row">
                   <label>心跳间隔 (秒)</label>
                   <div class="control">
-                    <input type="number" v-model.number="config.servers[selectedServerIdx].keep_alive_interval" @blur="saveConfig" />
+                    <input type="number" v-model.number="config.servers[selectedServerIdx].keep_alive_interval" @blur="saveConfig()" />
                   </div>
                 </div>
 
                 <div class="mac-row">
                   <label>校验主机密钥</label>
                   <div class="control">
-                    <input type="checkbox" v-model="config.servers[selectedServerIdx].strict_host_key" @change="saveConfig" />
+                    <input type="checkbox" v-model="config.servers[selectedServerIdx].strict_host_key" @change="saveConfig()" />
                   </div>
                 </div>
 
                 <div class="mac-row">
                   <label>预置密钥指纹</label>
                   <div class="control">
-                    <input v-model="config.servers[selectedServerIdx].host_key" placeholder="SHA256:xxxx（无人值守首次信任）" @blur="saveConfig" />
+                    <input v-model="config.servers[selectedServerIdx].host_key" placeholder="SHA256:xxxx（无人值守首次信任）" @blur="saveConfig()" />
                   </div>
                 </div>
                 
@@ -960,7 +1064,7 @@ async function removeServer(index: number) {
         
         <div class="settings-group">
           <label>
-            <input type="checkbox" v-model="config.routing.bypass_lan" @change="saveConfig" />
+            <input type="checkbox" v-model="config.routing.bypass_lan" @change="saveConfig()" />
             开启大陆 IP 绕过 (直连) 与 局域网直连
           </label>
           <div style="font-size: 12px; color: var(--muted); margin-left: 24px; margin-top: 4px;">
@@ -968,11 +1072,11 @@ async function removeServer(index: number) {
           </div>
           <div class="row" style="margin-top: 12px;">
             <label>路由规则订阅地址</label>
-            <input v-model="config.general.chnroute_url" placeholder="例如: https://.../chnroutes.txt" @change="saveConfig" />
+            <input v-model="config.general.chnroute_url" placeholder="例如: https://.../chnroutes.txt" @change="saveConfig()" />
           </div>
           <div class="row" style="margin-top: 12px;">
             <label>订阅更新频率</label>
-            <select v-model="config.general.chnroute_update_interval_hours" @change="saveConfig">
+            <select v-model="config.general.chnroute_update_interval_hours" @change="saveConfig()">
               <option :value="0.5">每 30 分钟</option>
               <option :value="1">每 1 小时</option>
               <option :value="2">每 2 小时</option>
@@ -985,7 +1089,7 @@ async function removeServer(index: number) {
         </div>
 
         <h2 style="margin-top: 8px;">代理模式</h2>
-        <select v-model="config.routing.mode" class="big-select" @change="saveConfig">
+        <select v-model="config.routing.mode" class="big-select" @change="saveConfig()">
           <option value="global">🌍 全局代理 (Global) - 所有流量走 SSH 隧道 (除大陆直连外)</option>
           <option value="whitelist">🛡️ 白名单模式 (Whitelist) - 仅白名单内的域名走隧道</option>
           <option value="blacklist">🛑 黑名单模式 (Blacklist) - 黑名单内域名直连，其余走隧道</option>
@@ -995,11 +1099,11 @@ async function removeServer(index: number) {
         <div class="rule-lists">
           <div class="list-col">
             <h3>白名单 (每行一个)</h3>
-            <textarea v-model="whitelistText" placeholder="支持 域名、IP 或 IP段，例如: google.com、192.168.1.100、10.0.0.0/8" @blur="saveConfig"></textarea>
+            <textarea v-model="whitelistText" placeholder="支持 域名、IP 或 IP段，例如: google.com、192.168.1.100、10.0.0.0/8" @blur="saveConfig()"></textarea>
           </div>
           <div class="list-col">
             <h3>黑名单 (每行一个)</h3>
-            <textarea v-model="blacklistText" placeholder="支持 域名、IP 或 IP段，例如: baidu.com、192.168.0.0/16" @blur="saveConfig"></textarea>
+            <textarea v-model="blacklistText" placeholder="支持 域名、IP 或 IP段，例如: baidu.com、192.168.0.0/16" @blur="saveConfig()"></textarea>
           </div>
         </div>
       </div>
@@ -1094,7 +1198,7 @@ async function removeServer(index: number) {
           <div class="mac-row">
             <label>自动启动主代理</label>
             <div class="control" style="justify-content: flex-end;">
-              <input type="checkbox" v-model="config.general.auto_connect" @change="saveConfig" />
+              <input type="checkbox" v-model="config.general.auto_connect" @change="saveConfig()" />
             </div>
           </div>
 
@@ -1102,7 +1206,7 @@ async function removeServer(index: number) {
             <label>接管系统代理</label>
             <div class="control" style="justify-content: space-between; gap: 12px;">
               <span style="font-size: 11px; color: var(--muted);">开启主代理时自动设置系统 SOCKS5 代理，停止后自动还原</span>
-              <input type="checkbox" v-model="config.general.auto_set_system_proxy" @change="saveConfig" style="flex-shrink: 0;" />
+              <input type="checkbox" v-model="config.general.auto_set_system_proxy" @change="saveConfig()" style="flex-shrink: 0;" />
             </div>
           </div>
 

@@ -28,3 +28,4 @@ configs/*.local.yaml
 *.njsproj
 *.sln
 *.sw?
+.workbuddy-ai

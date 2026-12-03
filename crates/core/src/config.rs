@@ -61,6 +61,19 @@ fn default_chnroute_url() -> String {
     "https://cdn.jsdelivr.net/gh/misakaio/chnroutes2@master/chnroutes.txt".to_string()
 }
 
+impl GeneralConfig {
+    /// 首次使用时的推荐默认值：开机自启与自动启动主代理都打开。
+    /// 仅用于「配置文件尚不存在」的全新安装，已有配置一律按文件内容加载，
+    /// 避免升级时把用户明确关闭的选项重新打开。
+    pub fn first_run_defaults() -> Self {
+        Self {
+            auto_startup: true,
+            auto_connect: true,
+            ..Default::default()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 /// 路由引擎的配置，包括代理模式（全局、直连、黑白名单）以及自定义的 IP/域名 分流规则
 pub struct RoutingConfig {
@@ -788,6 +801,41 @@ tunnels: []
         assert!(cfg.routing.bypass_lan, "mode 之外字段应缺省为 true");
         assert!(cfg.routing.whitelist.is_empty());
         assert!(cfg.routing.blacklist.is_empty());
+    }
+
+    /// 首次安装默认值：开机自启与自动启动主代理都开启；
+    /// 普通 Default 仍为全关，且 serde 缺省不能被 first_run_defaults 污染
+    #[test]
+    fn first_run_defaults_only_affect_fresh_install() {
+        let first = GeneralConfig::first_run_defaults();
+        assert!(first.auto_startup, "首次安装应默认开机自启");
+        assert!(first.auto_connect, "首次安装应默认自动启动主代理");
+        assert!(!first.auto_set_system_proxy, "接管系统代理风险高，不应默认开启");
+
+        let d = GeneralConfig::default();
+        assert!(!d.auto_startup, "普通 Default 不应被首次安装默认值影响");
+        assert!(!d.auto_connect);
+
+        // 配置里没写 general 段时仍走全关缺省，避免升级把用户关闭的选项打开
+        let cfg: Config = serde_yaml::from_str("servers: []\ntunnels: []\n").unwrap();
+        assert!(!cfg.general.auto_startup);
+        assert!(!cfg.general.auto_connect);
+    }
+
+    /// 用户显式关闭的选项必须能原样保留，不被默认值覆盖
+    #[test]
+    fn explicit_false_survives_round_trip() {
+        let yaml = "servers: []\ntunnels: []\ngeneral:\n  auto_startup: false\n  auto_connect: false\n";
+        let cfg: Config = serde_yaml::from_str(yaml).unwrap();
+        assert!(!cfg.general.auto_startup);
+        assert!(!cfg.general.auto_connect);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        cfg.save_to_file(&path).unwrap();
+        let reloaded = Config::load_from_file(&path).unwrap();
+        assert!(!reloaded.general.auto_startup, "保存后重新加载不应变回默认值");
+        assert!(!reloaded.general.auto_connect);
     }
 
     /// 多线程向同一路径保存时使用各自临时文件，最终文件必须是某一份完整配置
