@@ -1210,7 +1210,7 @@ async function removeServer(index: number) {
 
         <h2 style="margin-top: 8px;">代理模式</h2>
         <select v-model="config.routing.mode" class="big-select" @change="saveConfig()">
-          <option value="global">🌍 全局代理 (Global) - 所有流量走 SSH 隧道（仅 IP 目标可绕过）</option>
+          <option value="global">🌍 全局代理 (Global) - 所有流量走 SSH 隧道（黑名单与 IP 直连绕过仍可例外直连）</option>
           <option value="whitelist">🛡️ 白名单模式 (Whitelist) - 仅白名单内的域名走隧道</option>
           <option value="blacklist">🛑 黑名单模式 (Blacklist) - 黑名单内域名直连，其余走隧道</option>
           <option value="direct">⚡ 全局直连 (Direct) - 停用隧道，所有流量直连</option>
@@ -1220,10 +1220,12 @@ async function removeServer(index: number) {
           <div class="list-col">
             <h3>白名单 (每行一个)</h3>
             <textarea v-model="whitelistText" placeholder="支持 域名、IP 或 IP段，例如: google.com、192.168.1.100、10.0.0.0/8" @blur="saveConfig()"></textarea>
+            <div class="list-hint">仅白名单模式下生效：名单内走隧道，其余全部直连。</div>
           </div>
           <div class="list-col">
             <h3>黑名单 (每行一个)</h3>
             <textarea v-model="blacklistText" placeholder="支持 域名、IP 或 IP段，例如: baidu.com、192.168.0.0/16" @blur="saveConfig()"></textarea>
+            <div class="list-hint">全局 / 黑名单模式下均生效：名单内直连，其余按模式处理。</div>
           </div>
         </div>
       </div>

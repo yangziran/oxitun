@@ -1,4 +1,3 @@
-use std::process::Command;
 use std::sync::Mutex;
 
 /// 系统代理管理模块
@@ -56,8 +55,29 @@ static SAVED: Mutex<Option<SavedState>> = Mutex::new(None);
 /// 都在此锁下串行执行，避免并发调用出现「都通过 no-op 检查后 take(None) panic」的竞态。
 static OP_LOCK: Mutex<()> = Mutex::new(());
 
+/// 带超时的同步命令执行：任何 sysproxy 路径的外部命令都必须走这里，
+/// 防止 networksetup / gsettings 偶发挂起永久卡住重启事务（详见 run 注释）。
+fn run_output(cmd: &str, args: &[&str]) -> anyhow::Result<std::process::Output> {
+    let mut child_cmd = std::process::Command::new(cmd);
+    child_cmd.args(args);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child_cmd.output());
+    });
+    const RUN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+    match rx.recv_timeout(RUN_TIMEOUT) {
+        Ok(res) => res.map_err(|e| anyhow::anyhow!("{} {:?} 执行失败: {}", cmd, args, e)),
+        Err(_) => Err(anyhow::anyhow!(
+            "{} {:?} 执行超时（超过 {} 秒未返回），已放弃等待",
+            cmd,
+            args,
+            RUN_TIMEOUT.as_secs()
+        )),
+    }
+}
+
 fn run(cmd: &str, args: &[&str]) -> anyhow::Result<std::process::Output> {
-    let out = Command::new(cmd).args(args).output()?;
+    let out = run_output(cmd, args)?;
     if !out.status.success() {
         anyhow::bail!("{} {:?} 退出码非零: {}", cmd, args, out.status);
     }
@@ -94,7 +114,7 @@ fn is_macos_legal_unset(output: &str) -> bool {
 /// Err 表示命令失败——接管时必须失败即返回 Err，而不是按未设置继续。
 #[cfg(target_os = "macos")]
 fn ns_get_checked(args: &[&str]) -> anyhow::Result<Option<String>> {
-    let out = Command::new("networksetup").args(args).output()?;
+    let out = run_output("networksetup", args)?;
     if !out.status.success() {
         anyhow::bail!("networksetup {:?} 退出码非零: {}", args, out.status);
     }
@@ -240,10 +260,10 @@ pub fn set_system_proxy_ex(
 
     #[cfg(target_os = "macos")]
     {
-        let output = Command::new("sh")
-            .arg("-c")
-            .arg("networksetup -listnetworkserviceorder | grep -B 1 $(route -n get default | grep interface | awk '{print $2}') | head -n 1 | sed 's/.*) //'")
-            .output()?;
+        let output = run_output(
+            "sh",
+            &["-c", "networksetup -listnetworkserviceorder | grep -B 1 $(route -n get default | grep interface | awk '{print $2}') | head -n 1 | sed 's/.*) //'"],
+        )?;
 
         let mut service = String::from_utf8_lossy(&output.stdout).trim().to_string();
         if service.is_empty() {
@@ -425,9 +445,7 @@ pub fn set_system_proxy_ex(
         /// gget 的可区分失败版本：Ok(None) 表示「读取成功但无值」，
         /// Err 表示 gsettings 命令失败——接管时必须失败即返回 Err，而不是按未设置继续。
         fn gget(schema: &str, key: &str) -> anyhow::Result<Option<String>> {
-            let out = Command::new("gsettings")
-                .args(["get", schema, key])
-                .output()?;
+            let out = run_output("gsettings", &["get", schema, key])?;
             if !out.status.success() {
                 anyhow::bail!(
                     "gsettings get {} {} 退出码非零: {}",

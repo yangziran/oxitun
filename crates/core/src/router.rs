@@ -145,6 +145,11 @@ impl Router {
     pub async fn should_proxy(&self, host: &str) -> bool {
         match self.config.mode {
             RouteMode::Global => {
+                // 黑名单在全局模式下同样作为直连例外生效：
+                // 「全局代理 + 少量例外」是常见诉求，不应强迫用户切到黑名单模式
+                if self.match_rules(host, &self.blacklist_domains, &self.blacklist_cidrs) {
+                    return false;
+                }
                 if self.config.bypass_lan
                     && let Ok(ip) = self.resolve_and_check_bypass(host).await
                     && ip
@@ -443,6 +448,24 @@ mod tests {
     async fn mode_semantics() {
         let r = make_router(RouteMode::Global, vec![], vec![]).await;
         assert!(r.should_proxy("anything.com").await, "Global 全部代理");
+
+        // 全局模式下黑名单仍作为直连例外生效
+        let r = make_router(
+            RouteMode::Global,
+            vec![],
+            vec!["direct.com", "203.0.113.0/24"],
+        )
+        .await;
+        assert!(!r.should_proxy("direct.com").await, "Global 下黑名单域名直连");
+        assert!(
+            !r.should_proxy("sub.direct.com").await,
+            "Global 下黑名单子域同样直连"
+        );
+        assert!(
+            !r.should_proxy("203.0.113.9").await,
+            "Global 下黑名单 CIDR 直连"
+        );
+        assert!(r.should_proxy("other.com").await, "黑名单外仍走代理");
 
         let r = make_router(RouteMode::Direct, vec![], vec![]).await;
         assert!(!r.should_proxy("anything.com").await, "Direct 全部直连");

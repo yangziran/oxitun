@@ -1222,6 +1222,15 @@ pub fn run() {
                 }
             });
             if let Some(window) = app.get_webview_window("main") {
+                // 跨平台窗口圆角统一化：
+                // - macOS：titleBarStyle=Overlay 下系统原生裁剪四角圆角，保持默认装饰即可；
+                // - Linux/Windows：原生装饰四角为直角（Linux GTK 无圆角机制），
+                //   改用无边框 + 透明窗口，由前端 .mac-window 的 CSS border-radius 自绘四角，
+                //   拖拽仍走工具栏 data-tauri-drag-region，关闭按钮语义由 CloseRequested 事件保留。
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = window.set_decorations(false);
+                }
                 let window_clone = window.clone();
                 window.on_window_event(move |event| {
                     if let tauri::WindowEvent::CloseRequested { api, .. } = event {

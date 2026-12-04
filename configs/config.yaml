@@ -46,7 +46,7 @@ tunnels:
 
 routing:
   # 路由模式真值表（判断"是否走代理"）：
-  #   global    全部走代理（bypass_lan 开启时，局域网/大陆 IP 例外直连）
+  #   global    全部走代理（黑名单与 bypass_lan 命中时例外直连）
   #   whitelist 仅名单内走代理，其余全部直连
   #   blacklist 名单内直连，其余默认走代理（可叠加 bypass_lan 对局域网/大陆 IP 直连）
   #   direct    全部直连，不走代理
@@ -55,5 +55,5 @@ routing:
   whitelist:                      # whitelist 模式下走代理的域名/IP 名单（仅名单内代理）
     - "google.com"
     - "youtube.com"
-  blacklist:                      # blacklist 模式下直连的域名/IP 名单（名单内直连，其余默认代理）
+  blacklist:                      # 直连名单（名单内直连，其余默认代理）；global 与 blacklist 模式下均生效
     - "ads.example.com"

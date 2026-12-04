@@ -98,9 +98,13 @@ input, select, textarea, button, .status-pill, .proxy-control-card, .settings-mo
 .hk-trust:active { background: var(--accent-press); }
 
 /* CSS Resets & Base Styles */
-body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Arial, sans-serif; background: var(--bg);  color: var(--text); overflow: hidden; transition: background-color 0.3s, color 0.3s; }
-.mac-window { display: flex; flex-direction: column; height: 100vh; }
-.toolbar { display: flex; background: var(--toolbar); border-bottom: 1px solid var(--border); padding: 8px 16px; gap: 8px; justify-content: center; box-shadow: var(--shadow-toolbar); -webkit-app-region: drag; }
+/* 窗口背景透明（tauri.conf.json transparent+decorations:false），
+   圆角由 .mac-window 自绘：macOS 无边框窗口四角由透明背景裁出，
+   Linux/Windows 原生装饰风格不一，统一走 CSS 圆角保证四角一致 */
+html, body { background: transparent; }
+body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Arial, sans-serif; background: transparent; color: var(--text); overflow: hidden; transition: background-color 0.3s, color 0.3s; }
+.mac-window { display: flex; flex-direction: column; height: 100vh; background: var(--bg); border-radius: 10px; overflow: hidden; }
+.toolbar { display: flex; background: var(--toolbar); border-bottom: 1px solid var(--border); padding: 8px 16px; gap: 8px; justify-content: center; box-shadow: var(--shadow-toolbar); -webkit-app-region: drag; border-radius: 10px 10px 0 0; }
 .tab { padding: 4px 14px; cursor: pointer; border-radius: 6px; color: var(--text-soft); font-size: 13px; font-weight: 500; transition: all 0.2s; -webkit-app-region: no-drag; }
 .toolbar-settings-btn { -webkit-app-region: no-drag; }
 .tab:hover { background: var(--hover-strong); }
@@ -152,6 +156,7 @@ textarea { height: 150px; resize: none; font-family: monospace; }
 .rule-lists { display: flex; gap: 24px; margin-top: 8px; flex: 1; min-height: 0; }
 .list-col { flex: 1; display: flex; flex-direction: column; min-height: 0; }
 .list-col textarea { flex: 1; min-height: 0; }
+.list-hint { font-size: 12px; color: var(--muted); margin-top: 4px; line-height: 1.6; }
 .big-select { width: 100%; padding: 10px; font-size: 14px; }
 
 button { padding: 6px 14px; border: 1px solid var(--border); background: var(--surface); border-radius: 6px; cursor: pointer; font-size: 13px; color: var(--text); box-shadow: var(--shadow-btn); }
@@ -251,7 +256,7 @@ button:active { background: var(--hover); }
 @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
 
 /* Toast 分层反馈 */
-.toast-wrap { position: fixed; right: 16px; bottom: 16px; z-index: 1100; display: flex; flex-direction: column; gap: 8px; }
+.toast-wrap { position: fixed; right: 16px; bottom: 16px; z-index: 1100; display: flex; flex-direction: column; gap: 8px; padding-bottom: 10px; /* 让最下方 toast 不贴住透明圆角区 */ }
 .toast { padding: 10px 16px; border-radius: 8px; font-size: 13px; color: var(--text); background: var(--surface); border: 1px solid var(--border-soft); box-shadow: 0 8px 30px rgba(0,0,0,.12); max-width: 360px; }
 .toast.success { border-left: 3px solid var(--success); }
 .toast.error { border-left: 3px solid var(--danger); }

@@ -1,13 +1,15 @@
 use crate::config::{RoutingConfig, TunnelConfig, TunnelStrategy, TunnelType};
 use crate::pool::{ClientHandler, ServerPool};
 use crate::router::Router;
-use crate::socks5::{handle_socks5_handshake, send_socks5_reply};
+use crate::socks5::{
+    InboundProtocol, handle_socks5_handshake, rewrite_forward_request_head, send_socks5_reply,
+};
 use anyhow::{Result, anyhow};
 use log::{debug, error, info};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tokio::net::TcpListener;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -509,15 +511,14 @@ impl TunnelManager {
         let rr_counter = Arc::new(AtomicUsize::new(0));
 
         for ip in &[v4_ip, v6_ip] {
-            let local_addr = format!("{}:{}", ip, config.port);
-            let listener = match TcpListener::bind(&local_addr).await {
+            let listener = match crate::listener::bind_tcp_stack(ip, config.port).await {
                 Ok(l) => l,
                 Err(e) => {
-                    error!("绑定地址 {}: {} 失败", local_addr, e);
+                    error!("绑定地址 {}:{} 失败: {}", ip, config.port, e);
                     continue;
                 }
             };
-            info!("在 {} 监听本地隧道 {}", local_addr, config.name);
+            info!("在 {} 监听本地隧道 {}", listener.local_addr().map(|a| a.to_string()).unwrap_or_else(|_| format!("{}:{}", ip, config.port)), config.name);
 
             let pool = self.pool.clone();
             let cfg = config.clone();
@@ -626,15 +627,14 @@ impl TunnelManager {
         let rr_counter = Arc::new(AtomicUsize::new(0));
 
         for ip in &[v4_ip, v6_ip] {
-            let local_addr = format!("{}:{}", ip, config.port);
-            let listener = match TcpListener::bind(&local_addr).await {
+            let listener = match crate::listener::bind_tcp_stack(ip, config.port).await {
                 Ok(l) => l,
                 Err(e) => {
-                    error!("绑定地址 {}: {} 失败", local_addr, e);
+                    error!("绑定地址 {}:{} 失败: {}", ip, config.port, e);
                     continue;
                 }
             };
-            info!("在 {} 监听 SOCKS5 隧道 {}", local_addr, config.name);
+            info!("在 {} 监听 SOCKS5 隧道 {}", listener.local_addr().map(|a| a.to_string()).unwrap_or_else(|_| format!("{}:{}", ip, config.port)), config.name);
 
             let pool = self.pool.clone();
             let router = self.router.clone();
@@ -669,74 +669,8 @@ impl TunnelManager {
                                     // 取消优先：隧道停止时活跃数据流立即中断（drop 流即关闭连接）
                                     _ = cancel.cancelled() => {}
                                     _ = async {
-                                        match handle_socks5_handshake(&mut inbound).await {
-                                            Ok(target) => {
-                                                let host = target.host();
-                                                let port = target.port();
-
-                                                // 读取当前路由引擎快照（热替换后对后续连接立即生效）
-                                                let should_proxy = router.read().await.should_proxy(&host).await;
-                                                if should_proxy {
-                                                    debug!("通过代理请求 {}:{}", host, port);
-                                                    if let Ok((_server, handle_arc)) = pick_connection(
-                                                        &pool,
-                                                        &cfg,
-                                                        &rr_counter,
-                                                        &primary_server_names,
-                                                    )
-                                                    .await
-                                                    {
-                                                        let channel_res = handle_arc
-                                                            .channel_open_direct_tcpip(
-                                                                &host,
-                                                                port as u32,
-                                                                "127.0.0.1",
-                                                                0,
-                                                            )
-                                                            .await;
-                                                        match channel_res {
-                                                            Ok(channel) => {
-                                                                let _ = send_socks5_reply(&mut inbound, true).await;
-                                                                let mut stream = channel.into_stream();
-                                                                let _guard = crate::metrics::ConnectionGuard::new();
-                                                                if let Ok((tx, rx)) = crate::copy_bidirectional::copy_bidirectional_64k(&mut inbound, &mut stream).await {
-                                                                    crate::metrics::add_bytes(tx, rx);
-                                                                }
-                                                            }
-                                                            Err(e) => {
-                                                                error!(
-                                                                    "请求 {}:{} 建立直连通道失败: {:?}",
-                                                                    host, port, e
-                                                                );
-                                                                let _ =
-                                                                    send_socks5_reply(&mut inbound, false).await;
-                                                            }
-                                                        }
-                                                    } else {
-                                                        let _ = send_socks5_reply(&mut inbound, false).await;
-                                                    }
-                                                } else {
-                                                    debug!("直连请求 {}:{}", host, port);
-                                                    if let Ok(outbound) =
-                                                        tokio::net::TcpStream::connect((host.as_str(), port)).await
-                                                    {
-                                                        let _ = send_socks5_reply(&mut inbound, true).await;
-                                                        let mut outbound = outbound;
-                                                        let _guard = crate::metrics::ConnectionGuard::new();
-                                                        if let Ok((tx, rx)) =
-                                                            crate::copy_bidirectional::copy_bidirectional_64k(
-                                                                &mut inbound,
-                                                                &mut outbound,
-                                                            )
-                                                            .await
-                                                        {
-                                                            crate::metrics::add_bytes(tx, rx);
-                                                        }
-                                                    } else {
-                                                        let _ = send_socks5_reply(&mut inbound, false).await;
-                                                    }
-                                                }
-                                            }
+                                        let hs = match handle_socks5_handshake(&mut inbound).await {
+                                            Ok(hs) => hs,
                                             Err(e) => {
                                                 // 客户端建连后立刻关闭（端口探测、浏览器预连接取消等）
                                                 // 属于正常现象，不应与真正的握手错误混为 ERROR 日志。
@@ -748,10 +682,135 @@ impl TunnelManager {
                                                     .unwrap_or(false)
                                                     || e.to_string().contains("early eof");
                                                 if early_eof {
-                                                    debug!("SOCKS5 握手被客户端提前关闭: {}", e);
+                                                    debug!("握手被客户端提前关闭: {}", e);
                                                 } else {
-                                                    error!("SOCKS5 握手失败: {}", e);
+                                                    error!("握手失败: {}", e);
                                                 }
+                                                return;
+                                            }
+                                        };
+                                        let host = hs.target.host();
+                                        let port = hs.target.port();
+                                        let use_http_forward =
+                                            hs.protocol == InboundProtocol::HttpForward;
+                                        // SOCKS5 需要隧道就绪应答（send_socks5_reply）；
+                                        // HTTP CONNECT 的 200 应答已在握手时发送，HTTP forward
+                                        // 响应由目标服务器直接产生——这两者绝不能再发 SOCKS5 应答
+                                        let use_socks_reply =
+                                            hs.protocol == InboundProtocol::Socks5;
+
+                                        // 读取当前路由引擎快照（热替换后对后续连接立即生效）
+                                        let should_proxy = router.read().await.should_proxy(&host).await;
+                                        if should_proxy {
+                                            debug!("通过代理请求 {}:{}", host, port);
+                                            if let Ok((_server, handle_arc)) = pick_connection(
+                                                &pool,
+                                                &cfg,
+                                                &rr_counter,
+                                                &primary_server_names,
+                                            )
+                                            .await
+                                            {
+                                                let channel_res = handle_arc
+                                                    .channel_open_direct_tcpip(
+                                                        &host,
+                                                        port as u32,
+                                                        "127.0.0.1",
+                                                        0,
+                                                    )
+                                                    .await;
+                                                match channel_res {
+                                                    Ok(channel) => {
+                                                        // HTTP 正向代理：SSH 通道内直接对接目标 HTTP 服务，
+                                                        // 改写后的请求头先发，再双向拷贝余下流量
+                                                        if use_http_forward {
+                                                            let authority = if port == 80 {
+                                                                host.clone()
+                                                            } else {
+                                                                format!("{}:{}", host, port)
+                                                            };
+                                                            let rewritten = rewrite_forward_request_head(&hs.raw_head, &authority);
+                                                            let mut stream = channel.into_stream();
+                                                            let _guard = crate::metrics::ConnectionGuard::new();
+                                                            if stream.write_all(&rewritten).await.is_ok() {
+                                                                if let Ok((tx, rx)) = crate::copy_bidirectional::copy_bidirectional_64k(&mut inbound, &mut stream).await {
+                                                                    crate::metrics::add_bytes(tx, rx);
+                                                                }
+                                                            }
+                                                        } else {
+                                                            if use_socks_reply {
+                                                                let _ = send_socks5_reply(&mut inbound, true).await;
+                                                            }
+                                                            let mut stream = channel.into_stream();
+                                                            let _guard = crate::metrics::ConnectionGuard::new();
+                                                            if let Ok((tx, rx)) = crate::copy_bidirectional::copy_bidirectional_64k(&mut inbound, &mut stream).await {
+                                                                crate::metrics::add_bytes(tx, rx);
+                                                            }
+                                                        }
+                                                    }
+                                                    Err(e) => {
+                                                        error!(
+                                                            "请求 {}:{} 建立直连通道失败: {:?}",
+                                                            host, port, e
+                                                        );
+                                                        if use_http_forward {
+                                                            let _ = inbound.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n").await;
+                                                        } else if use_socks_reply {
+                                                            let _ =
+                                                                send_socks5_reply(&mut inbound, false).await;
+                                                        }
+                                                    }
+                                                }
+                                            } else if use_http_forward {
+                                                let _ = inbound.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n").await;
+                                            } else if use_socks_reply {
+                                                let _ = send_socks5_reply(&mut inbound, false).await;
+                                            }
+                                        } else {
+                                            debug!("直连请求 {}:{}", host, port);
+                                            if let Ok(outbound) =
+                                                tokio::net::TcpStream::connect((host.as_str(), port)).await
+                                            {
+                                                let mut outbound = outbound;
+                                                let _guard = crate::metrics::ConnectionGuard::new();
+                                                // HTTP 正向代理直连：目标就是明文 HTTP 服务，
+                                                // 改写后的请求头（去绝对 URI、补 Host）先发，再双向拷贝
+                                                if use_http_forward {
+                                                    let authority = if port == 80 {
+                                                        host.clone()
+                                                    } else {
+                                                        format!("{}:{}", host, port)
+                                                    };
+                                                    let rewritten = rewrite_forward_request_head(&hs.raw_head, &authority);
+                                                    if outbound.write_all(&rewritten).await.is_ok() {
+                                                        if let Ok((tx, rx)) =
+                                                            crate::copy_bidirectional::copy_bidirectional_64k(
+                                                                &mut inbound,
+                                                                &mut outbound,
+                                                            )
+                                                            .await
+                                                        {
+                                                            crate::metrics::add_bytes(tx, rx);
+                                                        }
+                                                    }
+                                                } else {
+                                                    if use_socks_reply {
+                                                        let _ = send_socks5_reply(&mut inbound, true).await;
+                                                    }
+                                                    if let Ok((tx, rx)) =
+                                                        crate::copy_bidirectional::copy_bidirectional_64k(
+                                                            &mut inbound,
+                                                            &mut outbound,
+                                                        )
+                                                        .await
+                                                    {
+                                                        crate::metrics::add_bytes(tx, rx);
+                                                    }
+                                                }
+                                            } else if use_http_forward {
+                                                let _ = inbound.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n").await;
+                                            } else if use_socks_reply {
+                                                let _ = send_socks5_reply(&mut inbound, false).await;
                                             }
                                         }
                                     } => {}
@@ -897,15 +956,14 @@ impl TunnelManager {
         let dns_server = Arc::new(crate::dns::DnsServer::new());
 
         for ip in &[v4_ip, v6_ip] {
-            let local_addr = format!("{}:{}", ip, config.port);
-            let socket = match tokio::net::UdpSocket::bind(&local_addr).await {
+            let socket = match crate::listener::bind_udp_stack(ip, config.port).await {
                 Ok(s) => Arc::new(s),
                 Err(e) => {
-                    error!("绑定 DNS UDP 到 {}: {} 失败", local_addr, e);
+                    error!("绑定 DNS UDP 到 {}:{} 失败: {}", ip, config.port, e);
                     continue;
                 }
             };
-            info!("在 {} 监听 DNS 隧道 {}", local_addr, config.name);
+            info!("在 {} 监听 DNS 隧道 {}", socket.local_addr().map(|a| a.to_string()).unwrap_or_else(|_| format!("{}:{}", ip, config.port)), config.name);
 
             let dns_server_clone = dns_server.clone();
             let remote_addr_clone = remote_addr.clone();
