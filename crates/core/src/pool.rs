@@ -1,4 +1,4 @@
-use crate::config::ServerConfig;
+use crate::config::{JumpMode, ServerConfig};
 use crate::host_key::{HostKeyBroker, PendingHostKey};
 use crate::known_hosts::KnownHostsStore;
 use anyhow::Result;
@@ -332,6 +332,9 @@ pub struct ServerPool {
     broker: HostKeyBroker,
     /// 整池重建次数（可观测性与测试用）
     rebuild_count: AtomicUsize,
+    /// auto 跳板模式下缓存“直连是否可用”：整池重建开始时清除，
+    /// 首条连接做完整 SSH 直连+认证探测，后续连接复用结果，避免重复直连超时
+    auto_jump_direct_ok: RwLock<HashMap<String, bool>>,
     /// 全局 shutdown 代际：disconnect_all/热更新移除连接组时递增。
     /// 在途重建/补池开头读取代际，发布句柄前复查：代际已变化说明结果已过期，必须丢弃
     shutdown_gen: AtomicUsize,
@@ -386,6 +389,7 @@ impl ServerPool {
             known_hosts,
             broker: HostKeyBroker::new(),
             rebuild_count: AtomicUsize::new(0),
+            auto_jump_direct_ok: RwLock::new(HashMap::new()),
             shutdown_gen: AtomicUsize::new(0),
             lifecycle: tokio::sync::Mutex::new(()),
             cancellation_token: std::sync::RwLock::new(CancellationToken::new()),
@@ -625,6 +629,8 @@ impl ServerPool {
                 return Err(anyhow::anyhow!("服务器 {} 的配置在重建期间已被移除", name));
             }
         };
+        // auto 跳板模式：每次整池重建都重新判断直连可用性，避免网络切换后沿用旧结论
+        self.auto_jump_direct_ok.write().await.remove(name);
         let pool_size = (config.pool_size as usize).max(1);
         // 记录期望池大小：部分成功时后台补池按此补齐缺失槽位
         *group.desired_size.write().expect("desired size lock") = pool_size;
@@ -996,14 +1002,8 @@ impl ServerPool {
         self.create_connection_inner(config, visited).await
     }
 
-    /// create_connection 的真实建连实现。
-    /// 测试注入的 hook 委托到此函数完成真实建连（不会再次被注入逻辑拦截）
-    async fn create_connection_inner(
-        self: &Arc<Self>,
-        config: &ServerConfig,
-        visited: &mut Vec<String>,
-    ) -> Result<russh::client::Handle<ClientHandler>> {
-        let russh_config = russh::client::Config {
+    fn make_russh_config(config: &ServerConfig) -> russh::client::Config {
+        russh::client::Config {
             nodelay: true,
             keepalive_interval: if config.keep_alive_interval > 0 {
                 Some(std::time::Duration::from_secs(config.keep_alive_interval))
@@ -1011,14 +1011,15 @@ impl ServerPool {
                 None
             },
             ..Default::default()
-        };
-        let host = config.host.clone();
-        let port = config.port;
-        let handler = ClientHandler {
+        }
+    }
+
+    fn make_client_handler(&self, config: &ServerConfig) -> ClientHandler {
+        ClientHandler {
             port_forwards: self.port_forwards.clone(),
             server_name: config.name.clone(),
-            host: host.clone(),
-            port,
+            host: config.host.clone(),
+            port: config.port,
             strict_host_key: config.strict_host_key,
             preset_host_key: config.host_key.clone().filter(|s| !s.trim().is_empty()),
             known_hosts: self.known_hosts.clone(),
@@ -1032,40 +1033,78 @@ impl ServerPool {
                 .read()
                 .expect("cancellation token lock")
                 .clone(),
+        }
+    }
+
+    /// 直连 SSH（含完整握手与认证）；auto 跳板模式用它做“直连是否可用”的真实探测
+    async fn connect_direct_session(
+        &self,
+        config: &ServerConfig,
+        timeout_secs: u64,
+    ) -> Result<russh::client::Handle<ClientHandler>> {
+        let stream = match tokio::time::timeout(
+            std::time::Duration::from_secs(timeout_secs),
+            tokio::net::TcpStream::connect((config.host.as_str(), config.port)),
+        )
+        .await
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => return Err(anyhow::anyhow!("TCP 连接错误: {}", e)),
+            Err(_) => return Err(anyhow::anyhow!("SSH 连接超时")),
         };
-
-        let timeout_secs = config.timeout_seconds as u64;
-        let jump_host = config.jump_host.clone().filter(|s| !s.trim().is_empty());
-
-        let mut session = if let Some(jump_name) = jump_host {
-            // ProxyJump：先取得跳板连接（递归，含完整 TOFU 与循环检测），再开 direct-tcpip 通道
-            log::info!("经跳板 {} 连接到 {}:{}", jump_name, host, port);
-            let jump_handle = self.get_connection_inner(&jump_name, visited).await?;
-            let channel = tokio::time::timeout(
-                std::time::Duration::from_secs(timeout_secs),
-                jump_handle.channel_open_direct_tcpip(&host, port as u32, "127.0.0.1", 0),
-            )
+        let _ = stream.set_nodelay(true);
+        let session = handshake_stream(
+            Self::make_russh_config(config),
+            stream,
+            self.make_client_handler(config),
+            timeout_secs,
+        )
+        .await?;
+        self.authenticate_session(config, session, timeout_secs)
             .await
-            .map_err(|_| anyhow::anyhow!("经跳板 {} 建立通道超时", jump_name))?
-            .map_err(|e| anyhow::anyhow!("经跳板 {} 建立通道失败: {}", jump_name, e))?;
-            let stream = channel.into_stream();
-            handshake_stream(russh_config, stream, handler, timeout_secs).await?
-        } else {
-            let stream = match tokio::time::timeout(
-                std::time::Duration::from_secs(timeout_secs),
-                tokio::net::TcpStream::connect((host.as_str(), port)),
-            )
-            .await
-            {
-                Ok(Ok(s)) => s,
-                Ok(Err(e)) => return Err(anyhow::anyhow!("TCP 连接错误: {}", e)),
-                Err(_) => return Err(anyhow::anyhow!("SSH 连接超时")),
-            };
-            let _ = stream.set_nodelay(true);
-            handshake_stream(russh_config, stream, handler, timeout_secs).await?
-        };
+    }
 
-        // 认证过程
+    /// 经跳板 SSH（含 direct-tcpip 通道、完整握手与认证）
+    async fn connect_via_jump_session(
+        self: &Arc<Self>,
+        config: &ServerConfig,
+        jump_name: &str,
+        visited: &mut Vec<String>,
+        timeout_secs: u64,
+    ) -> Result<russh::client::Handle<ClientHandler>> {
+        log::info!(
+            "经跳板 {} 连接到 {}:{}",
+            jump_name,
+            config.host,
+            config.port
+        );
+        let jump_handle = self.get_connection_inner(jump_name, visited).await?;
+        let channel = tokio::time::timeout(
+            std::time::Duration::from_secs(timeout_secs),
+            jump_handle.channel_open_direct_tcpip(&config.host, config.port as u32, "127.0.0.1", 0),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("经跳板 {} 建立通道超时", jump_name))?
+        .map_err(|e| anyhow::anyhow!("经跳板 {} 建立通道失败: {}", jump_name, e))?;
+        let stream = channel.into_stream();
+        let session = handshake_stream(
+            Self::make_russh_config(config),
+            stream,
+            self.make_client_handler(config),
+            timeout_secs,
+        )
+        .await?;
+        self.authenticate_session(config, session, timeout_secs)
+            .await
+    }
+
+    /// 认证已建立的 SSH 会话（密码 / 私钥文件 / 粘贴私钥内容）
+    async fn authenticate_session(
+        &self,
+        config: &ServerConfig,
+        mut session: russh::client::Handle<ClientHandler>,
+        timeout_secs: u64,
+    ) -> Result<russh::client::Handle<ClientHandler>> {
         let key_path_opt = config.key_path.as_deref().filter(|s| !s.trim().is_empty());
         let key_content_opt = config
             .key_content
@@ -1104,7 +1143,6 @@ impl ServerPool {
             let key = decode_secret_key(&key_str, pwd_opt)
                 .map_err(|e| anyhow::anyhow!("解析私钥失败: {}", e))?;
             let key_alg = PrivateKeyWithHashAlg::new(Arc::new(key), None);
-            // 认证同样受 timeout_seconds 约束，避免对端挂起导致建连永久阻塞
             tokio::time::timeout(
                 std::time::Duration::from_secs(timeout_secs),
                 session.authenticate_publickey(&config.user, key_alg),
@@ -1126,6 +1164,66 @@ impl ServerPool {
         }
 
         Ok(session)
+    }
+
+    /// create_connection 的真实建连实现。
+    /// 测试注入的 hook 委托到此函数完成真实建连（不会再次被注入逻辑拦截）
+    async fn create_connection_inner(
+        self: &Arc<Self>,
+        config: &ServerConfig,
+        visited: &mut Vec<String>,
+    ) -> Result<russh::client::Handle<ClientHandler>> {
+        let timeout_secs = config.timeout_seconds as u64;
+        let jump_host = config.jump_host.clone().filter(|s| !s.trim().is_empty());
+
+        match jump_host {
+            None => self.connect_direct_session(config, timeout_secs).await,
+            Some(jump_name) => {
+                if config.jump_mode != JumpMode::Auto {
+                    return self
+                        .connect_via_jump_session(config, &jump_name, visited, timeout_secs)
+                        .await;
+                }
+
+                let cached = self
+                    .auto_jump_direct_ok
+                    .read()
+                    .await
+                    .get(&config.name)
+                    .copied();
+                if cached == Some(false) {
+                    return self
+                        .connect_via_jump_session(config, &jump_name, visited, timeout_secs)
+                        .await;
+                }
+
+                // auto：先做完整 SSH 直连+认证探测；失败才回退跳板。
+                // 结果缓存到本次整池重建结束，避免 8 条连接重复直连超时。
+                match self.connect_direct_session(config, timeout_secs).await {
+                    Ok(session) => {
+                        self.auto_jump_direct_ok
+                            .write()
+                            .await
+                            .insert(config.name.clone(), true);
+                        Ok(session)
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "自动跳板模式：直连 {} 失败（{}），回退跳板 {}",
+                            config.name,
+                            e,
+                            jump_name
+                        );
+                        self.auto_jump_direct_ok
+                            .write()
+                            .await
+                            .insert(config.name.clone(), false);
+                        self.connect_via_jump_session(config, &jump_name, visited, timeout_secs)
+                            .await
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1455,6 +1553,7 @@ mod tests {
             strict_host_key: true,
             host_key: None,
             jump_host: None,
+            jump_mode: JumpMode::Manual,
         }
     }
 
@@ -1814,6 +1913,7 @@ mod tests {
             strict_host_key: false,
             host_key: None,
             jump_host: None,
+            jump_mode: JumpMode::Manual,
         }
     }
 

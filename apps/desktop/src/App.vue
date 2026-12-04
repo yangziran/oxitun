@@ -22,6 +22,7 @@ interface ServerConfig {
   encrypted?: boolean;
   key_content_encrypted?: boolean;
   jump_host?: string | null;
+  jump_mode?: "manual" | "auto";
 }
 
 interface TunnelConfig {
@@ -776,7 +777,7 @@ function addServer() {
     && selectedServerIdx.value < config.value.servers.length;
   config.value.servers.push({
     name: newName, host: "127.0.0.1", port: 22, user: "root", pool_size: 8, keep_alive_interval: 3,
-    timeout_seconds: 15, strict_host_key: true, auth_type: "password", jump_host: null
+    timeout_seconds: 15, strict_host_key: true, auth_type: "password", jump_host: null, jump_mode: "manual"
   });
   if (!hasSelection) selectedServerIdx.value = config.value.servers.length - 1;
   advancedExpanded.value = false;
@@ -1149,6 +1150,16 @@ async function removeServer(index: number) {
                     <select v-model="config.servers[selectedServerIdx].jump_host" @change="saveConfig()">
                       <option :value="null">无（直连）</option>
                       <option v-for="srv in config.servers.filter(s => s.name !== config.servers[selectedServerIdx].name)" :key="srv.name" :value="srv.name">{{ srv.name }}</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="mac-row">
+                  <label>跳板策略</label>
+                  <div class="control">
+                    <select v-model="config.servers[selectedServerIdx].jump_mode" @change="saveConfig()" :disabled="!config.servers[selectedServerIdx].jump_host">
+                      <option value="manual">手动（固定走跳板）</option>
+                      <option value="auto">自动（直连优先，失败走跳板）</option>
                     </select>
                   </div>
                 </div>

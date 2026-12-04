@@ -118,6 +118,15 @@ pub enum RouteMode {
     Direct,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+/// 跳板使用策略：manual 保持静态跳板；auto 每次整池重建先尝试直连，失败再回退跳板
+pub enum JumpMode {
+    #[default]
+    Manual,
+    Auto,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 /// 远端代理服务器节点配置（如 SSH 登录凭证、加密方式及并发连接池大小等）
 pub struct ServerConfig {
@@ -159,6 +168,9 @@ pub struct ServerConfig {
     /// ProxyJump 跳板节点名称（引用 servers 中另一节点；支持链式，自动检测循环）
     #[serde(default)]
     pub jump_host: Option<String>,
+    /// 跳板策略：manual 固定走 jump_host；auto 每次整池重建先尝试直连，失败回退 jump_host
+    #[serde(default)]
+    pub jump_mode: JumpMode,
 }
 
 fn default_pool_size() -> u32 {
@@ -487,6 +499,7 @@ mod tests {
             strict_host_key: true,
             host_key: None,
             jump_host: jump.map(String::from),
+            jump_mode: JumpMode::Manual,
         }
     }
 
@@ -817,6 +830,28 @@ tunnels: []
         // 整体缺省 routing 段：与手工 Default 完全一致
         let cfg: Config = serde_yaml::from_str("servers: []\ntunnels: []\n").unwrap();
         assert_eq!(cfg.routing, d, "缺省 routing 段应与 Default 一致");
+    }
+
+    /// jump_mode 缺省为 manual，显式 auto 可解析；非法值由 serde 拒绝
+    #[test]
+    fn jump_mode_defaults_to_manual_and_accepts_auto() {
+        let cfg: Config = serde_yaml::from_str(
+            "servers:\n- name: a\n  host: example.com\n  port: 22\n  user: u\n  jump_host: b\n- name: b\n  host: example.com\n  port: 22\n  user: u\ntunnels: []\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.servers[0].jump_mode, JumpMode::Manual);
+        assert_eq!(cfg.servers[1].jump_mode, JumpMode::Manual);
+
+        let cfg_auto: Config = serde_yaml::from_str(
+            "servers:\n- name: a\n  host: example.com\n  port: 22\n  user: u\n  jump_host: b\n  jump_mode: auto\n- name: b\n  host: example.com\n  port: 22\n  user: u\ntunnels: []\n",
+        )
+        .unwrap();
+        assert_eq!(cfg_auto.servers[0].jump_mode, JumpMode::Auto);
+
+        let bad = serde_yaml::from_str::<Config>(
+            "servers:\n- name: a\n  host: example.com\n  port: 22\n  user: u\n  jump_mode: sometimes\ntunnels: []\n",
+        );
+        assert!(bad.is_err(), "非法 jump_mode 必须被拒绝");
     }
 
     /// routing 段只给 mode 时必须可加载（其余字段走 serde 缺省）
