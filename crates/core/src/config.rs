@@ -126,12 +126,20 @@ pub struct ServerConfig {
     pub port: u16,
     pub user: String,
 
-    // 认证设置：password 或 key；未设置时优先使用非空 key_path
+    // 认证设置：password 或 key；未设置时优先使用非空 key_content / key_path
     pub auth_type: Option<String>,
     pub password: Option<String>,
+    /// 私钥文件路径；当 key_content 为空时使用
+    #[serde(default)]
     pub key_path: Option<String>,
+    /// 直接粘贴的私钥内容（PEM）；非空时优先于 key_path
+    #[serde(default)]
+    pub key_content: Option<String>,
     #[serde(default)]
     pub encrypted: Option<bool>,
+    /// key_content 是否已加密保存（与 password 的 encrypted 独立，避免互相影响）
+    #[serde(default)]
+    pub key_content_encrypted: Option<bool>,
 
     // 连接设置
     #[serde(default = "default_pool_size")]
@@ -388,6 +396,14 @@ impl Config {
                     srv.encrypted = Some(false);
                 }
             }
+            if srv.key_content_encrypted == Some(true) {
+                if let Some(content) = &srv.key_content {
+                    let decrypted = crate::crypto::decrypt(content)
+                        .with_context(|| format!("解密服务器 {} 的私钥内容失败", srv.name))?;
+                    srv.key_content = Some(decrypted);
+                }
+                srv.key_content_encrypted = Some(false);
+            }
         }
 
         // 旧配置迁移：无 primary 标记时，把第一个 Dynamic 隧道标记为主代理
@@ -414,6 +430,15 @@ impl Config {
                     .with_context(|| format!("加密服务器 {} 的密码失败", srv.name))?;
                 srv.password = Some(encrypted);
                 srv.encrypted = Some(true);
+            }
+            if srv.key_content_encrypted != Some(true)
+                && let Some(content) = &srv.key_content
+                && !content.is_empty()
+            {
+                let encrypted = crate::crypto::encrypt(content)
+                    .with_context(|| format!("加密服务器 {} 的私钥内容失败", srv.name))?;
+                srv.key_content = Some(encrypted);
+                srv.key_content_encrypted = Some(true);
             }
         }
 
@@ -453,7 +478,9 @@ mod tests {
             auth_type: None,
             password: Some("p".into()),
             key_path: None,
+            key_content: None,
             encrypted: None,
+            key_content_encrypted: None,
             pool_size: 1,
             keep_alive_interval: 3,
             timeout_seconds: 5,
@@ -810,7 +837,10 @@ tunnels: []
         let first = GeneralConfig::first_run_defaults();
         assert!(first.auto_startup, "首次安装应默认开机自启");
         assert!(first.auto_connect, "首次安装应默认自动启动主代理");
-        assert!(!first.auto_set_system_proxy, "接管系统代理风险高，不应默认开启");
+        assert!(
+            !first.auto_set_system_proxy,
+            "接管系统代理风险高，不应默认开启"
+        );
 
         let d = GeneralConfig::default();
         assert!(!d.auto_startup, "普通 Default 不应被首次安装默认值影响");
@@ -825,7 +855,8 @@ tunnels: []
     /// 用户显式关闭的选项必须能原样保留，不被默认值覆盖
     #[test]
     fn explicit_false_survives_round_trip() {
-        let yaml = "servers: []\ntunnels: []\ngeneral:\n  auto_startup: false\n  auto_connect: false\n";
+        let yaml =
+            "servers: []\ntunnels: []\ngeneral:\n  auto_startup: false\n  auto_connect: false\n";
         let cfg: Config = serde_yaml::from_str(yaml).unwrap();
         assert!(!cfg.general.auto_startup);
         assert!(!cfg.general.auto_connect);
@@ -834,7 +865,10 @@ tunnels: []
         let path = dir.path().join("config.yaml");
         cfg.save_to_file(&path).unwrap();
         let reloaded = Config::load_from_file(&path).unwrap();
-        assert!(!reloaded.general.auto_startup, "保存后重新加载不应变回默认值");
+        assert!(
+            !reloaded.general.auto_startup,
+            "保存后重新加载不应变回默认值"
+        );
         assert!(!reloaded.general.auto_connect);
     }
 

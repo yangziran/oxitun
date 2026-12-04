@@ -13,13 +13,15 @@ interface ServerConfig {
   auth_type?: string;
   password?: string;
   key_path?: string;
+  key_content?: string;
   pool_size: number;
   keep_alive_interval: number;
   timeout_seconds: number;
   strict_host_key: boolean;
   host_key?: string;
   encrypted?: boolean;
-  jump_host?: string;
+  key_content_encrypted?: boolean;
+  jump_host?: string | null;
 }
 
 interface TunnelConfig {
@@ -90,6 +92,7 @@ interface LogEntry { time: string; level: string; message: string }
 interface MetricsSnapshot { active_connections: number; bytes_tx: number; bytes_rx: number; ssh_pool_rebuilds: number; ssh_reconnects: number }
 const diagLogs = ref<LogEntry[]>([]);
 const diagMetrics = ref<MetricsSnapshot | null>(null);
+const logPanelRef = ref<HTMLElement | null>(null);
 let diagTimer: ReturnType<typeof setInterval> | null = null;
 
 async function refreshDiagnostics() {
@@ -102,6 +105,32 @@ async function refreshDiagnostics() {
 async function clearDiagLogs() {
   await invoke("clear_logs");
   diagLogs.value = [];
+}
+
+async function copyDiagLogs() {
+  if (diagLogs.value.length === 0) return;
+  const text = diagLogs.value
+    .map((e) => `${e.time}  ${e.level}  ${e.message}`)
+    .join("\n");
+  try {
+    await navigator.clipboard.writeText(text);
+    toast("success", `已复制 ${diagLogs.value.length} 条日志`);
+  } catch (e) {
+    toast("error", "复制失败");
+  }
+}
+
+// 日志面板内按 Cmd/Ctrl+A 时只选中日志内容，避免整页文本被选中
+function selectAllLogs(event: KeyboardEvent) {
+  if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "a") return;
+  event.preventDefault();
+  const panel = logPanelRef.value;
+  if (!panel) return;
+  const range = document.createRange();
+  range.selectNodeContents(panel);
+  const selection = window.getSelection();
+  selection?.removeAllRanges();
+  selection?.addRange(range);
 }
 
 watch(currentTab, (tab: string) => {
@@ -172,6 +201,30 @@ const statusText = computed(() =>
 );
 const selectedServerIdx = ref(0);
 const advancedExpanded = ref(false);
+
+// 私钥有「文件」和「内容」两种方式，UI 拆成三选一；
+// 后端仍统一用 auth_type=key，由 key_content 是否非空决定实际来源。
+type AuthMode = "password" | "key_path" | "key_content";
+const authMode = computed<AuthMode>({
+  get: () => {
+    const srv = config.value.servers[selectedServerIdx.value];
+    if (!srv || srv.auth_type !== "key") return "password";
+    return srv.key_content?.trim() ? "key_content" : "key_path";
+  },
+  set: (mode) => {
+    const srv = config.value.servers[selectedServerIdx.value];
+    if (!srv) return;
+    if (mode === "password") {
+      srv.auth_type = "password";
+    } else {
+      srv.auth_type = "key";
+      // 切回文件路径时清空内容，避免后端「内容优先」继续生效
+      if (mode === "key_path") srv.key_content = "";
+      else srv.key_content = srv.key_content ?? "";
+    }
+    saveConfig();
+  },
+});
 
 // 主代理与自定义规则按显式 primary 标记分离（不再依赖 tunnels[0] 位置约定）
 const primaryTunnel = computed(() => config.value.tunnels.find(t => t.primary));
@@ -383,7 +436,9 @@ async function loadConfig() {
     const res = await invoke<Config>("get_config");
     
     for (let srv of res.servers) {
-      if (!srv.auth_type) srv.auth_type = srv.key_path?.trim() ? "key" : "password";
+      if (!srv.auth_type) {
+        srv.auth_type = srv.key_content?.trim() || srv.key_path?.trim() ? "key" : "password";
+      }
       if (srv.pool_size === undefined) srv.pool_size = 8;
       if (srv.timeout_seconds === undefined) srv.timeout_seconds = 15;
     }
@@ -721,7 +776,7 @@ function addServer() {
     && selectedServerIdx.value < config.value.servers.length;
   config.value.servers.push({
     name: newName, host: "127.0.0.1", port: 22, user: "root", pool_size: 8, keep_alive_interval: 3,
-    timeout_seconds: 15, strict_host_key: true, auth_type: "password"
+    timeout_seconds: 15, strict_host_key: true, auth_type: "password", jump_host: null
   });
   if (!hasSelection) selectedServerIdx.value = config.value.servers.length - 1;
   advancedExpanded.value = false;
@@ -979,21 +1034,64 @@ async function removeServer(index: number) {
 
               <div class="mac-row">
                 <label>身份验证</label>
-                <div class="control" style="gap: 8px; max-width: 300px; width: 100%;">
-                  <select v-model="config.servers[selectedServerIdx].auth_type" @change="saveConfig()" style="width: 100px; flex-shrink: 0;">
+                <div class="control">
+                  <select v-model="authMode" style="max-width: 280px;">
                     <option value="password">密码</option>
-                    <option value="key">私钥</option>
+                    <option value="key_path">私钥文件</option>
+                    <option value="key_content">私钥内容</option>
                   </select>
-                  
-                  <input v-if="config.servers[selectedServerIdx].auth_type === 'password'"
-                         type="password" v-model="config.servers[selectedServerIdx].password" 
-                         placeholder="输入登录密码" @blur="saveConfig()" style="flex: 1;" />
-                         
-                  <input v-else 
-                         v-model="config.servers[selectedServerIdx].key_path" 
-                         placeholder="例如: ~/.ssh/id_rsa" @blur="saveConfig()" style="flex: 1;" />
                 </div>
               </div>
+
+              <div class="mac-row" v-if="authMode === 'password'">
+                <label>登录密码</label>
+                <div class="control">
+                  <input type="password" v-model="config.servers[selectedServerIdx].password"
+                         placeholder="输入登录密码" @blur="saveConfig()" />
+                </div>
+              </div>
+
+              <template v-else-if="authMode === 'key_path'">
+                <div class="mac-row">
+                  <label>密钥文件路径</label>
+                  <div class="control">
+                    <input v-model="config.servers[selectedServerIdx].key_path"
+                           placeholder="例如: ~/.ssh/id_rsa" @blur="saveConfig()" />
+                  </div>
+                </div>
+
+                <div class="mac-row">
+                  <label>私钥口令</label>
+                  <div class="control">
+                    <input type="password" v-model="config.servers[selectedServerIdx].password"
+                           placeholder="加密私钥时填写，可留空" @blur="saveConfig()" />
+                  </div>
+                </div>
+              </template>
+
+              <template v-else>
+                <div class="mac-row key-content-row">
+                  <label>私钥内容</label>
+                  <div class="control">
+                    <textarea v-model="config.servers[selectedServerIdx].key_content"
+                              rows="5" spellcheck="false"
+                              placeholder="-----BEGIN OPENSSH PRIVATE KEY-----&#10;粘贴完整私钥内容"
+                              @blur="saveConfig()"></textarea>
+                  </div>
+                </div>
+
+                <div class="mac-row">
+                  <label>私钥口令</label>
+                  <div class="control">
+                    <input type="password" v-model="config.servers[selectedServerIdx].password"
+                           placeholder="加密私钥时填写，可留空" @blur="saveConfig()" />
+                  </div>
+                </div>
+
+                <div class="key-content-hint">
+                  私钥内容会加密保存；留空则回退到密钥文件路径。
+                </div>
+              </template>
 
               <div style="margin: 12px 0;">
                 <button class="primary-btn" @click="testConnection(config.servers[selectedServerIdx].name)" :disabled="isTesting" style="background: var(--success); width: 100%;">
@@ -1044,6 +1142,16 @@ async function removeServer(index: number) {
                     <input v-model="config.servers[selectedServerIdx].host_key" placeholder="SHA256:xxxx（无人值守首次信任）" @blur="saveConfig()" />
                   </div>
                 </div>
+
+                <div class="mac-row">
+                  <label>跳板节点</label>
+                  <div class="control">
+                    <select v-model="config.servers[selectedServerIdx].jump_host" @change="saveConfig()">
+                      <option :value="null">无（直连）</option>
+                      <option v-for="srv in config.servers.filter(s => s.name !== config.servers[selectedServerIdx].name)" :key="srv.name" :value="srv.name">{{ srv.name }}</option>
+                    </select>
+                  </div>
+                </div>
                 
               </div>
             </div>
@@ -1065,10 +1173,11 @@ async function removeServer(index: number) {
         <div class="settings-group">
           <label>
             <input type="checkbox" v-model="config.routing.bypass_lan" @change="saveConfig()" />
-            开启大陆 IP 绕过 (直连) 与 局域网直连
+            IP 直连绕过（仅目标本身是 IP 时生效）
           </label>
-          <div style="font-size: 12px; color: var(--muted); margin-left: 24px; margin-top: 4px;">
-            底层的二分查找引擎会毫秒级识别 8000+ 条国内 IP 规则，大幅降低国内访问延迟。
+          <div style="font-size: 12px; color: var(--muted); margin-left: 24px; margin-top: 4px; line-height: 1.6;">
+            目标为局域网或大陆 IP 时直连，域名不走此规则；域名请在下方白名单 / 黑名单中配置。<br />
+            内置二分查找引擎可毫秒级匹配 8000+ 条大陆 IP 段；若平时只按域名分流，可关闭此项。
           </div>
           <div class="row" style="margin-top: 12px;">
             <label>路由规则订阅地址</label>
@@ -1090,7 +1199,7 @@ async function removeServer(index: number) {
 
         <h2 style="margin-top: 8px;">代理模式</h2>
         <select v-model="config.routing.mode" class="big-select" @change="saveConfig()">
-          <option value="global">🌍 全局代理 (Global) - 所有流量走 SSH 隧道 (除大陆直连外)</option>
+          <option value="global">🌍 全局代理 (Global) - 所有流量走 SSH 隧道（仅 IP 目标可绕过）</option>
           <option value="whitelist">🛡️ 白名单模式 (Whitelist) - 仅白名单内的域名走隧道</option>
           <option value="blacklist">🛑 黑名单模式 (Blacklist) - 黑名单内域名直连，其余走隧道</option>
           <option value="direct">⚡ 全局直连 (Direct) - 停用隧道，所有流量直连</option>
@@ -1134,10 +1243,13 @@ async function removeServer(index: number) {
         <div class="settings-group diag-log-group">
           <h3 class="group-title" style="display: flex; justify-content: space-between; align-items: center; flex-shrink: 0;">
             运行日志
-            <button style="font-size: 12px; padding: 2px 10px;" @click="clearDiagLogs" :disabled="diagLogs.length === 0">清空</button>
+            <span style="display: flex; gap: 6px;">
+              <button class="copy-btn" style="font-size: 12px; padding: 2px 10px;" @click="copyDiagLogs" :disabled="diagLogs.length === 0" title="复制全部日志到剪贴板">复制</button>
+              <button style="font-size: 12px; padding: 2px 10px;" @click="clearDiagLogs" :disabled="diagLogs.length === 0">清空</button>
+            </span>
           </h3>
           <div v-if="diagLogs.length === 0" class="empty-state" style="padding: 24px;">暂无日志</div>
-          <div v-else class="log-panel">
+          <div v-else ref="logPanelRef" class="log-panel" tabindex="0" @keydown="selectAllLogs">
             <div v-for="(entry, i) in diagLogs" :key="i" class="log-row">
               <span class="log-time">{{ entry.time }}</span>
               <span class="log-level" :class="entry.level.toLowerCase()">{{ entry.level }}</span>

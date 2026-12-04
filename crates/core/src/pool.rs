@@ -1067,6 +1067,10 @@ impl ServerPool {
 
         // 认证过程
         let key_path_opt = config.key_path.as_deref().filter(|s| !s.trim().is_empty());
+        let key_content_opt = config
+            .key_content
+            .as_deref()
+            .filter(|s| !s.trim().is_empty());
         let pwd_opt = config.password.as_deref().filter(|s| !s.trim().is_empty());
         let auth_type = config
             .auth_type
@@ -1082,16 +1086,21 @@ impl ServerPool {
                     other
                 ));
             }
-            None => key_path_opt.is_some(),
+            None => key_path_opt.is_some() || key_content_opt.is_some(),
         };
 
         let auth_res = if use_key {
-            let key_path =
-                key_path_opt.ok_or_else(|| anyhow::anyhow!("私钥认证未提供 key_path"))?;
-            let key_path = expand_home_path(key_path)?;
-            let key_str = tokio::fs::read_to_string(&key_path)
-                .await
-                .map_err(|e| anyhow::anyhow!("读取私钥失败 {}: {}", key_path.display(), e))?;
+            // 粘贴内容优先；兼容原有 key_path 配置
+            let key_str = if let Some(content) = key_content_opt {
+                content.to_string()
+            } else {
+                let key_path = key_path_opt
+                    .ok_or_else(|| anyhow::anyhow!("私钥认证未提供 key_path 或 key_content"))?;
+                let key_path = expand_home_path(key_path)?;
+                tokio::fs::read_to_string(&key_path)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("读取私钥失败 {}: {}", key_path.display(), e))?
+            };
             let key = decode_secret_key(&key_str, pwd_opt)
                 .map_err(|e| anyhow::anyhow!("解析私钥失败: {}", e))?;
             let key_alg = PrivateKeyWithHashAlg::new(Arc::new(key), None);
@@ -1437,7 +1446,9 @@ mod tests {
             auth_type: None,
             password: Some("p".to_string()),
             key_path: None,
+            key_content: None,
             encrypted: None,
+            key_content_encrypted: None,
             pool_size: 2,
             keep_alive_interval: 3,
             timeout_seconds: 1,
@@ -1794,7 +1805,9 @@ mod tests {
             auth_type: Some("password".to_string()),
             password: Some("p".to_string()),
             key_path: None,
+            key_content: None,
             encrypted: None,
+            key_content_encrypted: None,
             pool_size,
             keep_alive_interval: 0,
             timeout_seconds: 10,

@@ -738,7 +738,20 @@ impl TunnelManager {
                                                 }
                                             }
                                             Err(e) => {
-                                                error!("SOCKS5 握手失败: {}", e);
+                                                // 客户端建连后立刻关闭（端口探测、浏览器预连接取消等）
+                                                // 属于正常现象，不应与真正的握手错误混为 ERROR 日志。
+                                                let early_eof = e
+                                                    .downcast_ref::<std::io::Error>()
+                                                    .map(|io| {
+                                                        io.kind() == std::io::ErrorKind::UnexpectedEof
+                                                    })
+                                                    .unwrap_or(false)
+                                                    || e.to_string().contains("early eof");
+                                                if early_eof {
+                                                    debug!("SOCKS5 握手被客户端提前关闭: {}", e);
+                                                } else {
+                                                    error!("SOCKS5 握手失败: {}", e);
+                                                }
                                             }
                                         }
                                     } => {}

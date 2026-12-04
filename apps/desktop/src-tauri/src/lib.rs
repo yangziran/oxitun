@@ -10,7 +10,7 @@ use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::Emitter;
 use tauri::{AppHandle, Manager, State};
-use tauri_plugin_autostart::{ManagerExt, MacosLauncher};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::Mutex;
 
@@ -120,6 +120,11 @@ fn update_tray_menu(app: &AppHandle) {
             .enabled(false)
             .build(&app_handle)
             .unwrap(),
+        );
+        builder = builder.item(
+            &MenuItemBuilder::with_id("show_main", "显示主界面")
+                .build(&app_handle)
+                .unwrap(),
         );
         builder = builder.item(
             &MenuItemBuilder::with_id(
@@ -820,10 +825,7 @@ fn legacy_autostart_plist(app: &AppHandle) -> Option<PathBuf> {
 /// 开机自启是否真正注册：新登录项或旧 LaunchAgent 任一存在即视为已注册。
 #[tauri::command]
 fn get_autostart_state(app: AppHandle) -> Result<bool, String> {
-    let mut enabled = app
-        .autolaunch()
-        .is_enabled()
-        .map_err(|e| e.to_string())?;
+    let mut enabled = app.autolaunch().is_enabled().map_err(|e| e.to_string())?;
     #[cfg(target_os = "macos")]
     if !enabled {
         if let Some(path) = legacy_autostart_plist(&app) {
@@ -1080,6 +1082,25 @@ pub fn run() {
                             "quit" => {
                                 lifecycle_stop(&state, &app_handle).await;
                                 app_handle.exit(0);
+                            }
+                            "show_main" => {
+                                if let Some(window) = app_handle.get_webview_window("main") {
+                                    #[cfg(target_os = "macos")]
+                                    {
+                                        let _ = app_handle.set_activation_policy(
+                                            tauri::ActivationPolicy::Regular,
+                                        );
+                                        let _ = app_handle.show();
+                                    }
+                                    let _ = window.show();
+                                    let _ = window.set_focus();
+                                    let w = window.clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        tokio::time::sleep(std::time::Duration::from_millis(50))
+                                            .await;
+                                        let _ = w.set_focus();
+                                    });
+                                }
                             }
                             "preferences" => {
                                 if let Some(window) = app_handle.get_webview_window("main") {
